@@ -1,6 +1,7 @@
 use crate::contact_sheet::write_contact_sheet;
 use crate::index::index_directory;
 use crate::model::InferenceEngine;
+use crate::ocr::ocr_backend_name;
 use crate::search::{SearchRequest, run_search};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -29,6 +30,12 @@ struct RpcRequest {
     #[serde(default)]
     no_index: bool,
     #[serde(default)]
+    ocr: bool,
+    #[serde(default)]
+    ocr_only: bool,
+    #[serde(default)]
+    fast_ocr: bool,
+    #[serde(default)]
     contact_sheet: Option<PathBuf>,
 }
 
@@ -52,8 +59,6 @@ fn write_line(out: &mut impl Write, resp: &RpcResponse) -> Result<()> {
 }
 
 /// Line-delimited JSONL stdio sidecar server for LumiCull Electron / AI Agents.
-/// Keeps ONNX sessions warm across requests and supports explicit `unload_text` / `unload_all`
-/// to keep desktop memory footprint minimal when search is idle.
 pub fn run_stdio_server(engine: &mut InferenceEngine) -> Result<()> {
     let stdin = io::stdin();
     let stdout = io::stdout();
@@ -98,6 +103,7 @@ pub fn run_stdio_server(engine: &mut InferenceEngine) -> Result<()> {
                             "embed_dim": engine.model.manifest.embed_dim,
                             "vision_loaded": engine.is_vision_loaded(),
                             "text_loaded": engine.is_text_loaded(),
+                            "ocr_backend": ocr_backend_name(),
                         })),
                         error: None,
                     },
@@ -113,6 +119,7 @@ pub fn run_stdio_server(engine: &mut InferenceEngine) -> Result<()> {
                         result: Some(serde_json::json!({
                             "dir": engine.model.dir,
                             "manifest": engine.model.manifest,
+                            "ocr_backend": ocr_backend_name(),
                         })),
                         error: None,
                     },
@@ -166,14 +173,20 @@ pub fn run_stdio_server(engine: &mut InferenceEngine) -> Result<()> {
                     &dir,
                     req.index_path.as_deref(),
                     req.reindex,
-                    |done, total| {
+                    req.ocr,
+                    req.fast_ocr,
+                    |phase, done, total| {
                         let _ = write_line(
                             &mut out,
                             &RpcResponse {
                                 id: pid.clone(),
                                 ok: true,
                                 event: Some("progress"),
-                                result: Some(serde_json::json!({ "done": done, "total": total })),
+                                result: Some(serde_json::json!({
+                                    "phase": phase,
+                                    "done": done,
+                                    "total": total,
+                                })),
                                 error: None,
                             },
                         );
@@ -225,9 +238,12 @@ pub fn run_stdio_server(engine: &mut InferenceEngine) -> Result<()> {
                     threshold: req.threshold,
                     no_index: req.no_index,
                     reindex: req.reindex,
+                    use_ocr: req.ocr,
+                    ocr_only: req.ocr_only,
+                    fast_ocr: req.fast_ocr,
                     subset_paths: None,
                 };
-                match run_search(engine, &sreq, |_, _| {}) {
+                match run_search(engine, &sreq, |_, _, _| {}) {
                     Ok(resp) => {
                         if let Some(sheet) = req.contact_sheet {
                             if !resp.hits.is_empty() {

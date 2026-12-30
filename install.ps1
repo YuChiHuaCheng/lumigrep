@@ -8,7 +8,7 @@
 $ErrorActionPreference = "Stop"
 
 $Repo = "YuChiHuaCheng/lumigrep"
-$Version = if ($env:LUMIGREP_VERSION) { $env:LUMIGREP_VERSION } else { "v0.1.0" }
+$Version = if ($env:LUMIGREP_VERSION) { $env:LUMIGREP_VERSION } else { "v0.2.0" }
 $Pack = if ($env:LUMIGREP_PACK) { $env:LUMIGREP_PACK } else { "pro" }
 $Mirror = if ($env:LUMIGREP_MIRROR) { $env:LUMIGREP_MIRROR.TrimEnd("/") } else { "" }
 $InstallDir = if ($env:LUMIGREP_INSTALL_DIR) { $env:LUMIGREP_INSTALL_DIR } else { Join-Path $env:LOCALAPPDATA "lumigrep\bin" }

@@ -1,8 +1,8 @@
 # LumiGrep
 
-**专为中文场景与摄影工作流打造的纯本地、单文件语义搜图引擎。**
+**专为中文场景、截图与摄影工作流打造的纯本地、单文件「语义 + OCR」搜图引擎。**
 
-一句话（中文或英文）、一张参考图、或“文字 + 参考图”组合，毫秒级检索本地文件夹里的照片、截图与**相机 RAW 原片**。零 Python、零 PyTorch、23 MB 单文件二进制，既能给 Claude Code / Codex / Cursor 等 AI Agent 当省 Token 的本地搜图 CLI，也能作为常驻 Sidecar 引擎直接嵌入 [LumiCull 择光](https://github.com/YuChiHuaCheng/LumiCull) 等桌面软件。
+一句话（中文或英文）、一张参考图、或图片里的精确文字（公司名、税号、报错码、UI 文案），毫秒级检索本地文件夹里的照片、截图、发票与**相机 RAW 原片**。零 Python、零 PyTorch、24 MB 单文件二进制，既能给 Claude Code / Codex / Cursor 等 AI Agent 当省 Token 的本地搜图 CLI，也能作为常驻 Sidecar 引擎直接嵌入 [LumiCull 择光](https://github.com/YuChiHuaCheng/LumiCull) 等桌面软件。
 
 <p>
   <a href="https://github.com/YuChiHuaCheng/lumigrep/releases/latest"><strong>下载安装包与模型</strong></a>
@@ -46,19 +46,24 @@
 
 ## 核心能力
 
-1. **原生中文 / 英文自然语言搜图**
+1. **原生中文 / 英文自然语言搜图（CLIP 视觉语义）**
    直接输入中文场景、服饰、动作、道具或风格描述（如「新娘拿着团扇坐在红色床上」「黑白照片里的接吻」「穿红色长裙的伴娘」「多层白色婚礼蛋糕」），毫秒级返回排序路径与相似度。
-2. **多参考图以图搜图（最多 8 张）**
+2. **「CLIP 语义 + 本地 OCR」双路混合检索（v0.2.0 新增）**
+   加上 `--ocr` 即可同步检索图片内的中英文小字（公司名称、发票抬头、18 位税号、报错码、按钮文案），并直接在终端/JSON 中返回 `[OCR: ...]` 命中摘要；纯查文字还可用 `--ocr-only`（免加载 CLIP 模型）。
+   - **macOS**：内置原生 Apple Vision Framework（`zh-Hans / zh-Hant / en-US`），**0 MB 额外模型体积**，神经网络引擎加速；
+   - **Windows / Linux**：自动检测 `tesseract` CLI（`chi_sim+eng`），未安装时平滑回退纯语义模式。
+   - SQLite 独立缓存 `ocr_texts` 表，切换 CLIP 档位不丢失 OCR 缓存。
+3. **多参考图以图搜图（最多 8 张）**
    传入 1~8 张参考图，按平均余弦相似度召回同构图、同氛围或同场景照片，自动排除参考图本身。
-3. **文字 + 参考图混合检索（Robust Z-Score 融合）**
+4. **文字 + 参考图混合检索（Robust Z-Score 融合）**
    通过中位数绝对偏差（MAD）自动对齐文搜图与图搜图的分数分布，在 JSON 中同时返回综合 `score`、`text_score` 与 `image_score`。
-4. **纯 Rust 相机 RAW 内嵌预览直搜 + EXIF 自动纠偏**
+5. **纯 Rust 相机 RAW 内嵌预览直搜 + EXIF 自动纠偏**
    免装 ExifTool，原生从 `.cr2 / .cr3 / .nef / .nrw / .arw / .dng / .raf / .rw2 / .pef / .orf` 提取高清内嵌预览，自动按 EXIF 方向摆正竖拍照片。
-5. **一键生成编号联系表（`--contact-sheet`）**
+6. **一键生成编号联系表（`--contact-sheet`）**
    自动拼出最多 36 张带高对比度编号角的 PNG 联系表（内置像素数字字体，零系统字体依赖），让 AI Agent 一次扫完并按编号取回路径，大幅节省多模态上下文 Token。
-6. **FP16 紧凑增量索引 & 不污染原片目录**
+7. **FP16 紧凑增量索引 & 不污染原片目录**
    向量以 FP16 半精度存入 SQLite（512 维仅 1 KB/张，1 万张照片索引约 10 MB），按 `(size, mtime)` 毫秒级跳过未改动与不可读文件；支持 `--index-path` 外置数据库路径，**绝不往相机卡或原片目录写隐藏文件**。
-7. **懒加载双塔 + Sidecar 常驻服务（`serve --stdio`）**
+8. **懒加载双塔 + Sidecar 常驻服务（`serve --stdio`）**
    建索引只加载视觉模型；常驻模式下新中文词检索仅 **~7 ms**，支持随时调用 `unload_text` / `unload_all` 主动释放内存。
 
 ---
@@ -134,16 +139,22 @@ lumigrep index --dir ./wedding-photos --index-path ~/.cache/lumigrep/wedding.db
 # 2) 中文自然语言搜图 + 生成编号联系表
 lumigrep "交换戒指特写" --dir ./wedding-photos --top 6 --json --contact-sheet /tmp/ring.png
 
-# 3) 切换轻量档搜图
+# 3) 截图 / 发票「CLIP 语义 + 本地 OCR」混合检索（同时查画面与公司名/文字）
+lumigrep "杭州衍境 电子发票" --dir ./screenshots --ocr --top 5
+
+# 4) 纯 OCR 精准查税号 / 报错码 / 按钮文案（免加载 CLIP 模型）
+lumigrep "91330110MAKP7TF92K" --dir ./screenshots --ocr-only --top 5
+
+# 5) 切换轻量档搜图
 lumigrep --pack lite "海边沙滩情侣" --dir ./wedding-photos --top 10
 
-# 4) 以图搜图（支持最多 8 个 --image）
+# 6) 以图搜图（支持最多 8 个 --image）
 lumigrep --image ./ref.jpg --dir ./wedding-photos --top 10
 
-# 5) 文 + 图混合检索（像这张图，但偏日落逆光）
+# 7) 文 + 图混合检索（像这张图，但偏日落逆光）
 lumigrep "日落逆光" --image ./ref.jpg --dir ./wedding-photos --top 10 --json
 
-# 6) 与 fd / xargs 管道组合（只检索 RAW 和 JPG 并复制命中结果）
+# 8) 与 fd / xargs 管道组合（只检索 RAW 和 JPG 并复制命中结果）
 fd -0 -e jpg -e cr3 . ./wedding-photos \
   | lumigrep "新娘手捧花" --dir ./wedding-photos --files0-from - --top 12 -0 \
   | xargs -0 -I{} cp {} ./picks/
@@ -175,7 +186,7 @@ fd -0 -e jpg -e cr3 . ./wedding-photos \
 
 ## 已知边界（不吹牛）
 
-- **不擅长逐字 OCR 与复杂 UI 按钮精确定位**：CLIP 擅长场景、主体、服饰、动作、构图与氛围语义；精确搜截图里的某段文字请配合 OCR。
+- **跨平台 OCR 差异**：macOS 已内嵌原生 Apple Vision OCR（零依赖、开箱即用）；Windows / Linux 的 `--ocr` 模式需要本机已安装 `tesseract` 及中文字库（未安装时平滑回退纯 CLIP 语义搜索）。
 - **单主题图库建议看排序/联系表而非低死阈值**：整场全是婚礼照片时，任意婚礼词的基准余弦都会偏高（`pro` 档约 `0.38–0.42`，真命中约 `0.45–0.50`），建议配合 `--top N` 或 `--contact-sheet` 快速挑图。
 - **RAW 依赖相机内嵌预览**：与 Lightroom / 择光快速模式一致，短边 `< 256px` 或无内嵌预览的占位 RAW 会被安全跳过。
 

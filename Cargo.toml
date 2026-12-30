@@ -1,8 +1,8 @@
 [package]
 name = "lumigrep"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
-description = "Fast, private, Chinese+English local semantic image & Camera RAW search engine (single binary, zero PyTorch, CLI + Sidecar)"
+description = "Fast, private, Chinese+English local semantic + OCR image & Camera RAW search engine (single binary, zero PyTorch, CLI + Sidecar)"
 license = "MIT"
 repository = "https://github.com/YuChiHuaCheng/lumigrep"
 keywords = ["clip", "image-search", "semantic-search", "raw", "onnx"]
@@ -28,6 +28,9 @@ sha2 = "0.10"
 tar = "0.4"
 tokenizers = { version = "1.0", default-features = false, features = ["convert", "normalizers", "bpe", "unigram", "wordpiece", "wordlevel", "unicode-scripts"] }
 walkdir = "2.5"
+
+[target.'cfg(target_os = "macos")'.build-dependencies]
+cc = "1.2"
 
 [profile.release]
 opt-level = 3

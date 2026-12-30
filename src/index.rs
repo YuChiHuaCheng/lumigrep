@@ -1,5 +1,6 @@
 use crate::media::{DiscoveredFile, discover_images, load_image, preprocess_image};
 use crate::model::InferenceEngine;
+use crate::ocr::extract_ocr_text;
 use anyhow::{Context, Result};
 use half::f16;
 use rayon::prelude::*;
@@ -8,9 +9,10 @@ use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-const SCHEMA_VERSION: &str = "1";
+const SCHEMA_VERSION: &str = "2";
 const INFER_BATCH_SIZE: usize = 8;
 const COMMIT_CHUNK_SIZE: usize = 64;
+const OCR_CHUNK_SIZE: usize = 32;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct IndexStats {
@@ -19,6 +21,8 @@ pub struct IndexStats {
     pub skipped_cached: usize,
     pub skipped_failed: usize,
     pub removed_stale: usize,
+    pub ocr_indexed: usize,
+    pub ocr_cached: usize,
     pub elapsed_ms: u64,
     pub index_path: String,
     pub model_name: String,
@@ -52,7 +56,7 @@ pub fn decode_f16_le(bytes: &[u8]) -> Vec<f32> {
     out
 }
 
-pub fn open_index_db(db_path: &Path, model_name: &str, embed_dim: usize) -> Result<Connection> {
+pub fn open_db_base(db_path: &Path) -> Result<Connection> {
     if let Some(parent) = db_path.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent)
@@ -84,8 +88,19 @@ pub fn open_index_db(db_path: &Path, model_name: &str, embed_dim: usize) -> Resu
             rel_path TEXT PRIMARY KEY,
             file_size INTEGER NOT NULL,
             mtime_ns INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS ocr_texts (
+            rel_path TEXT PRIMARY KEY,
+            file_size INTEGER NOT NULL,
+            mtime_ns INTEGER NOT NULL,
+            text TEXT NOT NULL
         );",
     )?;
+    Ok(conn)
+}
+
+pub fn open_index_db(db_path: &Path, model_name: &str, embed_dim: usize) -> Result<Connection> {
+    let conn = open_db_base(db_path)?;
 
     let existing_model: Option<String> = conn
         .query_row("SELECT value FROM meta WHERE key = 'model_name'", [], |r| {
@@ -101,6 +116,8 @@ pub fn open_index_db(db_path: &Path, model_name: &str, embed_dim: usize) -> Resu
     if existing_model.as_deref() != Some(model_name)
         || existing_dim.as_deref() != Some(&embed_dim.to_string())
     {
+        // Note: switching CLIP models invalidates image/query embeddings,
+        // while preserving model-independent `ocr_texts`!
         conn.execute("DELETE FROM images", [])?;
         conn.execute("DELETE FROM query_cache", [])?;
         conn.execute("DELETE FROM failed_files", [])?;
@@ -126,10 +143,12 @@ pub fn index_directory<F>(
     root: &Path,
     index_path: Option<&Path>,
     reindex: bool,
+    with_ocr: bool,
+    fast_ocr: bool,
     mut on_progress: F,
 ) -> Result<IndexStats>
 where
-    F: FnMut(usize, usize),
+    F: FnMut(&str, usize, usize),
 {
     let t0 = std::time::Instant::now();
     let canonical_root = std::fs::canonicalize(root)
@@ -145,12 +164,14 @@ where
     if reindex {
         conn.execute("DELETE FROM images", [])?;
         conn.execute("DELETE FROM failed_files", [])?;
+        if with_ocr {
+            conn.execute("DELETE FROM ocr_texts", [])?;
+        }
     }
 
     let discovered = discover_images(&canonical_root)?;
     let total_files = discovered.len();
 
-    // Load existing file stats in one query
     let mut existing: HashMap<String, (u64, i64)> = HashMap::new();
     {
         let mut stmt = conn.prepare("SELECT rel_path, file_size, mtime_ns FROM images")?;
@@ -192,8 +213,10 @@ where
         let tx = conn.transaction()?;
         {
             let mut del = tx.prepare("DELETE FROM images WHERE rel_path = ?1")?;
+            let mut del_ocr = tx.prepare("DELETE FROM ocr_texts WHERE rel_path = ?1")?;
             for s in &stale {
                 del.execute(params![s])?;
+                del_ocr.execute(params![s])?;
             }
         }
         tx.commit()?;
@@ -223,10 +246,9 @@ where
 
     if !to_index.is_empty() {
         let mut done_so_far = skipped_cached + skipped_failed;
-        on_progress(done_so_far, total_files);
+        on_progress("embed", done_so_far, total_files);
 
         for chunk in to_index.chunks(COMMIT_CHUNK_SIZE) {
-            // Decode & preprocess images in parallel across CPU cores
             let decoded: Vec<(&DiscoveredFile, Option<Vec<f32>>)> = chunk
                 .par_iter()
                 .map(|&f| {
@@ -294,9 +316,15 @@ where
             }
 
             done_so_far += chunk.len();
-            on_progress(done_so_far, total_files);
+            on_progress("embed", done_so_far, total_files);
         }
     }
+
+    let (ocr_indexed, ocr_cached) = if with_ocr {
+        index_ocr_conn(&mut conn, &discovered, false, fast_ocr, &mut on_progress)?
+    } else {
+        (0, 0)
+    };
 
     Ok(IndexStats {
         total_files,
@@ -304,10 +332,128 @@ where
         skipped_cached,
         skipped_failed,
         removed_stale,
+        ocr_indexed,
+        ocr_cached,
         elapsed_ms: t0.elapsed().as_millis() as u64,
         index_path: db_path.to_string_lossy().to_string(),
         model_name,
     })
+}
+
+/// Incrementally extract local OCR text without requiring any CLIP model to be loaded.
+pub fn index_ocr_only<F>(
+    root: &Path,
+    index_path: Option<&Path>,
+    reindex: bool,
+    fast_ocr: bool,
+    mut on_progress: F,
+) -> Result<(usize, usize, usize)>
+where
+    F: FnMut(&str, usize, usize),
+{
+    let canonical_root = std::fs::canonicalize(root)
+        .with_context(|| format!("directory not found: {}", root.display()))?;
+    let db_path = index_path
+        .map(PathBuf::from)
+        .unwrap_or_else(|| default_index_path(&canonical_root));
+    let mut conn = open_db_base(&db_path)?;
+    let discovered = discover_images(&canonical_root)?;
+    let (ocr_indexed, ocr_cached) =
+        index_ocr_conn(&mut conn, &discovered, reindex, fast_ocr, &mut on_progress)?;
+    Ok((discovered.len(), ocr_indexed, ocr_cached))
+}
+
+fn index_ocr_conn<F>(
+    conn: &mut Connection,
+    discovered: &[DiscoveredFile],
+    reindex: bool,
+    fast_ocr: bool,
+    on_progress: &mut F,
+) -> Result<(usize, usize)>
+where
+    F: FnMut(&str, usize, usize),
+{
+    if reindex {
+        conn.execute("DELETE FROM ocr_texts", [])?;
+    }
+
+    let mut existing: HashMap<String, (u64, i64)> = HashMap::new();
+    {
+        let mut stmt = conn.prepare("SELECT rel_path, file_size, mtime_ns FROM ocr_texts")?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)? as u64,
+                row.get::<_, i64>(2)?,
+            ))
+        })?;
+        for r in rows.flatten() {
+            existing.insert(r.0, (r.1, r.2));
+        }
+    }
+
+    let discovered_set: HashSet<&str> = discovered.iter().map(|f| f.rel_path.as_str()).collect();
+    let stale: Vec<String> = existing
+        .keys()
+        .filter(|k| !discovered_set.contains(k.as_str()))
+        .cloned()
+        .collect();
+    if !stale.is_empty() {
+        let tx = conn.transaction()?;
+        {
+            let mut del = tx.prepare("DELETE FROM ocr_texts WHERE rel_path = ?1")?;
+            for s in &stale {
+                del.execute(params![s])?;
+            }
+        }
+        tx.commit()?;
+    }
+
+    let mut to_ocr: Vec<&DiscoveredFile> = Vec::new();
+    let mut cached = 0usize;
+    for f in discovered {
+        if let Some(&(sz, mt)) = existing.get(&f.rel_path) {
+            if sz == f.size && mt == f.mtime_ns {
+                cached += 1;
+                continue;
+            }
+        }
+        to_ocr.push(f);
+    }
+
+    let mut indexed = 0usize;
+    let total = discovered.len();
+    if !to_ocr.is_empty() {
+        let mut done = cached;
+        on_progress("ocr", done, total);
+
+        for chunk in to_ocr.chunks(OCR_CHUNK_SIZE) {
+            let results: Vec<(&DiscoveredFile, String)> = chunk
+                .par_iter()
+                .map(|&f| {
+                    let txt = extract_ocr_text(&f.abs_path, fast_ocr).unwrap_or_default();
+                    (f, txt)
+                })
+                .collect();
+
+            let tx = conn.transaction()?;
+            {
+                let mut ins = tx.prepare(
+                    "INSERT OR REPLACE INTO ocr_texts (rel_path, file_size, mtime_ns, text)
+                     VALUES (?1, ?2, ?3, ?4)",
+                )?;
+                for (f, txt) in &results {
+                    ins.execute(params![f.rel_path, f.size as i64, f.mtime_ns, txt])?;
+                }
+            }
+            tx.commit()?;
+            indexed += results.len();
+            done += chunk.len();
+            on_progress("ocr", done, total);
+        }
+    }
+
+    Ok((indexed, cached))
 }
 
 pub fn load_all_vectors(
@@ -333,6 +479,20 @@ pub fn load_all_vectors(
         }
     }
     Ok(out)
+}
+
+pub fn load_all_ocr_texts(conn: &Connection) -> Result<HashMap<String, String>> {
+    let mut stmt = conn.prepare("SELECT rel_path, text FROM ocr_texts")?;
+    let rows = stmt.query_map([], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    })?;
+    let mut map = HashMap::new();
+    for r in rows.flatten() {
+        if !r.1.is_empty() {
+            map.insert(r.0, r.1);
+        }
+    }
+    Ok(map)
 }
 
 pub fn get_or_compute_text_embedding(

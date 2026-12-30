@@ -3,16 +3,18 @@ mod index;
 mod manifest;
 mod media;
 mod model;
+mod ocr;
 mod search;
 mod serve;
 
 use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand};
 use contact_sheet::write_contact_sheet;
-use index::index_directory;
+use index::{index_directory, index_ocr_only};
 use manifest::{PACK_LITE, PACK_PRO, download_model_pack, resolve_model, sha256_file};
 use model::InferenceEngine;
-use search::{SearchRequest, run_search};
+use ocr::ocr_backend_name;
+use search::{SearchRequest, run_ocr_only_search, run_search};
 use std::collections::HashSet;
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
@@ -22,7 +24,7 @@ use std::process::ExitCode;
 #[command(
     name = "lumigrep",
     version,
-    about = "Fast, private, Chinese+English local semantic image & Camera RAW search engine"
+    about = "Fast, private, Chinese+English local semantic + OCR image & Camera RAW search engine"
 )]
 struct Cli {
     /// Directory containing a custom model bundle (manifest.json + ONNX files)
@@ -47,9 +49,9 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Commands {
-    /// Pre-index all images and Camera RAW previews in a directory
+    /// Pre-index images, Camera RAW previews, and (optionally) local OCR text
     Index(IndexArgs),
-    /// Search images by Chinese/English description, reference image(s), or both
+    /// Search images by Chinese/English description, in-image OCR text, reference image(s), or both
     Search(SearchArgs),
     /// Run a persistent JSONL stdio sidecar server (for LumiCull / desktop apps / AI agents)
     Serve {
@@ -91,7 +93,7 @@ enum ModelsAction {
         #[arg(long)]
         force: bool,
     },
-    /// List available official model packs and their local install status
+    /// List available official model packs and local OCR backend status
     List,
 }
 
@@ -105,7 +107,19 @@ struct IndexArgs {
     #[arg(long)]
     index_path: Option<PathBuf>,
 
-    /// Force re-embedding all images from scratch
+    /// Also extract & cache local OCR text (Chinese + English) for screenshots/invoices
+    #[arg(long, env = "LUMIGREP_OCR")]
+    ocr: bool,
+
+    /// Only build the OCR text index (skips CLIP vision inference and requires no CLIP model)
+    #[arg(long)]
+    ocr_only: bool,
+
+    /// Use faster, slightly less accurate OCR recognition mode
+    #[arg(long)]
+    fast_ocr: bool,
+
+    /// Force re-embedding / re-OCR all images from scratch
     #[arg(long)]
     reindex: bool,
 
@@ -120,7 +134,7 @@ struct IndexArgs {
 
 #[derive(Args, Debug)]
 struct SearchArgs {
-    /// Natural-language query (Chinese, English, or mixed)
+    /// Natural-language query (Chinese, English, mixed, or exact text inside screenshots/invoices)
     query: Option<String>,
 
     /// Folder to search recursively
@@ -131,11 +145,23 @@ struct SearchArgs {
     #[arg(short = 'i', long = "image")]
     images: Vec<PathBuf>,
 
+    /// Enable CLIP + local OCR hybrid search (finds company names, invoice titles, error codes, UI copy)
+    #[arg(long, env = "LUMIGREP_OCR")]
+    ocr: bool,
+
+    /// Search purely by local OCR text (no CLIP model required, exact text matching)
+    #[arg(long)]
+    ocr_only: bool,
+
+    /// Use faster OCR recognition mode when indexing new screenshots
+    #[arg(long)]
+    fast_ocr: bool,
+
     /// Maximum number of matches to return
     #[arg(long, default_value_t = 5)]
     top: usize,
 
-    /// Cosine similarity threshold (pass -1 to disable cutoff and always return top-N)
+    /// Similarity threshold (pass -1 to disable cutoff and always return top-N)
     #[arg(long, allow_hyphen_values = true)]
     threshold: Option<f32>,
 
@@ -198,34 +224,7 @@ fn read_files0_subset(source: &PathBuf) -> Result<HashSet<PathBuf>> {
     Ok(set)
 }
 
-fn run_search_cli(engine: &mut InferenceEngine, args: SearchArgs) -> Result<ExitCode> {
-    let Some(dir) = args.dir else {
-        anyhow::bail!("missing --dir <DIR>. Run `lumigrep --help` for usage.");
-    };
-    let subset_paths = match &args.files0_from {
-        Some(src) => Some(read_files0_subset(src)?),
-        None => None,
-    };
-
-    let req = SearchRequest {
-        dir,
-        index_path: args.index_path,
-        query: args.query,
-        images: args.images,
-        top: args.top,
-        threshold: args.threshold,
-        no_index: args.no_index,
-        reindex: args.reindex,
-        subset_paths,
-    };
-
-    let quiet = args.quiet;
-    let resp = run_search(engine, &req, |done, total| {
-        if !quiet {
-            eprintln!("Indexed {}/{} images", done, total);
-        }
-    })?;
-
+fn emit_search_output(resp: &search::SearchResponse, args: &SearchArgs) -> Result<ExitCode> {
     if let Some(sheet_path) = &args.contact_sheet {
         if !resp.hits.is_empty() {
             write_contact_sheet(&resp.hits, sheet_path)?;
@@ -247,12 +246,22 @@ fn run_search_cli(engine: &mut InferenceEngine, args: SearchArgs) -> Result<Exit
         }
     } else {
         for (idx, h) in resp.hits.iter().enumerate() {
-            println!("{:>2}. {:.4}  {}", idx + 1, h.score, h.path);
+            if let Some(ref snip) = h.ocr_snippet {
+                println!(
+                    "{:>2}. {:.4}  {}  [OCR: {}]",
+                    idx + 1,
+                    h.score,
+                    h.path,
+                    snip
+                );
+            } else {
+                println!("{:>2}. {:.4}  {}", idx + 1, h.score, h.path);
+            }
         }
     }
 
     if resp.hits.is_empty() {
-        if let Some(miss) = resp.closest_miss {
+        if let Some(miss) = &resp.closest_miss {
             eprintln!(
                 "no image reached threshold; closest: {:.4} {}",
                 miss.score, miss.path
@@ -264,6 +273,56 @@ fn run_search_cli(engine: &mut InferenceEngine, args: SearchArgs) -> Result<Exit
     }
 
     Ok(ExitCode::SUCCESS)
+}
+
+fn run_search_cli(
+    cli_model_dir: Option<&std::path::Path>,
+    cli_pack: Option<&str>,
+    threads: usize,
+    args: SearchArgs,
+) -> Result<ExitCode> {
+    let Some(dir) = args.dir.clone() else {
+        anyhow::bail!("missing --dir <DIR>. Run `lumigrep --help` for usage.");
+    };
+    let subset_paths = match &args.files0_from {
+        Some(src) => Some(read_files0_subset(src)?),
+        None => None,
+    };
+
+    let req = SearchRequest {
+        dir,
+        index_path: args.index_path.clone(),
+        query: args.query.clone(),
+        images: args.images.clone(),
+        top: args.top,
+        threshold: args.threshold,
+        no_index: args.no_index,
+        reindex: args.reindex,
+        use_ocr: args.ocr || args.ocr_only,
+        ocr_only: args.ocr_only,
+        fast_ocr: args.fast_ocr,
+        subset_paths,
+    };
+
+    let quiet = args.quiet;
+    let resp = if req.ocr_only {
+        run_ocr_only_search(&req, |phase, done, total| {
+            if !quiet {
+                eprintln!("[{}] {}/{} images", phase, done, total);
+            }
+        })?
+    } else {
+        let resolved = resolve_model(cli_model_dir, cli_pack)?;
+        let mut engine = InferenceEngine::new(resolved, threads)?;
+        run_search(&mut engine, &req, |phase, done, total| {
+            if !quiet {
+                let label = if phase == "ocr" { "OCR" } else { "Indexed" };
+                eprintln!("{} {}/{} images", label, done, total);
+            }
+        })?
+    };
+
+    emit_search_output(&resp, &args)
 }
 
 fn print_model_info(resolved: &manifest::ResolvedModel, verify: bool) -> Result<()> {
@@ -279,6 +338,7 @@ fn print_model_info(resolved: &manifest::ResolvedModel, verify: bool) -> Result<
         "Family: {} (dim={})",
         resolved.manifest.family, resolved.manifest.embed_dim
     );
+    println!("OCR   : {}", ocr_backend_name());
     println!("Dir   : {}", resolved.dir.display());
     for (label, path) in &files {
         let sz = std::fs::metadata(path)?.len();
@@ -332,6 +392,7 @@ fn run() -> Result<ExitCode> {
                         spec.id, spec.download_mb, spec.unpacked_mb, status, spec.summary
                     );
                 }
+                println!("OCR    built-in [{}]", ocr_backend_name());
                 Ok(ExitCode::SUCCESS)
             }
             None => {
@@ -341,17 +402,55 @@ fn run() -> Result<ExitCode> {
             }
         },
         Some(Commands::Index(args)) => {
+            let quiet = args.quiet;
+            if args.ocr_only {
+                let t0 = std::time::Instant::now();
+                let (total, indexed, cached) = index_ocr_only(
+                    &args.dir,
+                    args.index_path.as_deref(),
+                    args.reindex,
+                    args.fast_ocr,
+                    |_, done, total| {
+                        if !quiet {
+                            eprintln!("OCR {}/{} images", done, total);
+                        }
+                    },
+                )?;
+                if args.json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "total_files": total,
+                            "ocr_indexed": indexed,
+                            "ocr_cached": cached,
+                            "elapsed_ms": t0.elapsed().as_millis() as u64,
+                            "ocr_backend": ocr_backend_name(),
+                        }))?
+                    );
+                } else if !quiet {
+                    eprintln!(
+                        "Done OCR: {} indexed, {} cached ({} ms)",
+                        indexed,
+                        cached,
+                        t0.elapsed().as_millis()
+                    );
+                }
+                return Ok(ExitCode::SUCCESS);
+            }
+
             let resolved = resolve_model(cli.model_dir.as_deref(), cli.pack.as_deref())?;
             let mut engine = InferenceEngine::new(resolved, cli.threads)?;
-            let quiet = args.quiet;
             let stats = index_directory(
                 &mut engine,
                 &args.dir,
                 args.index_path.as_deref(),
                 args.reindex,
-                |done, total| {
+                args.ocr,
+                args.fast_ocr,
+                |phase, done, total| {
                     if !quiet {
-                        eprintln!("Indexed {}/{} images", done, total);
+                        let label = if phase == "ocr" { "OCR" } else { "Indexed" };
+                        eprintln!("{} {}/{} images", label, done, total);
                     }
                 },
             )?;
@@ -359,21 +458,23 @@ fn run() -> Result<ExitCode> {
                 println!("{}", serde_json::to_string_pretty(&stats)?);
             } else if !quiet {
                 eprintln!(
-                    "Done: {} indexed, {} cached, {} failed, {} stale removed ({} ms)",
+                    "Done: {} indexed, {} cached, {} failed, {} stale removed, {} ocr ({} ms)",
                     stats.indexed,
                     stats.skipped_cached,
                     stats.skipped_failed,
                     stats.removed_stale,
+                    stats.ocr_indexed,
                     stats.elapsed_ms
                 );
             }
             Ok(ExitCode::SUCCESS)
         }
-        Some(Commands::Search(args)) => {
-            let resolved = resolve_model(cli.model_dir.as_deref(), cli.pack.as_deref())?;
-            let mut engine = InferenceEngine::new(resolved, cli.threads)?;
-            run_search_cli(&mut engine, args)
-        }
+        Some(Commands::Search(args)) => run_search_cli(
+            cli.model_dir.as_deref(),
+            cli.pack.as_deref(),
+            cli.threads,
+            args,
+        ),
         Some(Commands::Serve { .. }) => {
             let resolved = resolve_model(cli.model_dir.as_deref(), cli.pack.as_deref())?;
             let mut engine = InferenceEngine::new(resolved, cli.threads)?;
@@ -390,9 +491,12 @@ fn run() -> Result<ExitCode> {
                 println!();
                 return Ok(ExitCode::SUCCESS);
             }
-            let resolved = resolve_model(cli.model_dir.as_deref(), cli.pack.as_deref())?;
-            let mut engine = InferenceEngine::new(resolved, cli.threads)?;
-            run_search_cli(&mut engine, cli.direct_search)
+            run_search_cli(
+                cli.model_dir.as_deref(),
+                cli.pack.as_deref(),
+                cli.threads,
+                cli.direct_search,
+            )
         }
     }
 }

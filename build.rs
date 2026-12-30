@@ -1,6 +1,17 @@
 fn main() {
     #[cfg(target_os = "macos")]
     {
+        // Compile native Apple Vision OCR bridge (zero external dependencies, zh-Hans + zh-Hant + en-US)
+        println!("cargo:rerun-if-changed=src/ocr_macos.m");
+        cc::Build::new()
+            .file("src/ocr_macos.m")
+            .flag("-fobjc-arc")
+            .compile("lumigrep_macos_ocr");
+        println!("cargo:rustc-link-lib=framework=Vision");
+        println!("cargo:rustc-link-lib=framework=CoreGraphics");
+        println!("cargo:rustc-link-lib=framework=ImageIO");
+        println!("cargo:rustc-link-lib=framework=Foundation");
+
         // Static libonnxruntime.a on Apple Silicon uses Objective-C @available checks
         // which reference ___isPlatformVersionAtLeast from libclang_rt.osx.a.
         if let Ok(out) = std::process::Command::new("clang")
