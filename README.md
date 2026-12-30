@@ -82,31 +82,43 @@
 
 ## 快速上手
 
-### 1. 下载单文件二进制
+### 一行命令全自动安装（推荐）
 
-从 [GitHub Releases](https://github.com/YuChiHuaCheng/lumigrep/releases/latest) 下载对应平台压缩包并解压：
-- **macOS (Apple Silicon)**: `lumigrep-macos-arm64.tar.gz`
-- **Windows (x64)**: `lumigrep-windows-x64.zip`
-- **Linux (x64)**: `lumigrep-linux-x64.tar.gz`
+自动完成：**下载单文件二进制 → 装入系统 PATH → macOS 自动解除隔离 → 下载并校验离线模型包**，装完直接搜图：
 
-> macOS 首次运行如提示无法验证开发者，执行 `xattr -dr com.apple.quarantine ./lumigrep` 即可。
-
-### 2. 一键下载离线模型包（自动校验 SHA-256）
+**macOS (Apple Silicon) / Linux (x64)**：
 
 ```bash
-# 下载高精版 pro（推荐，240 MB 下载，细粒度最强）
-lumigrep models download --pack pro
-
-# 或下载极速轻量版 lite（90 MB 下载，46~60 张/秒）
-lumigrep models download --pack lite
-
-# 国内网络可选配 GitHub 加速前缀
-lumigrep models download --pack pro --mirror https://gh-proxy.com
+curl -fsSL https://raw.githubusercontent.com/YuChiHuaCheng/lumigrep/main/install.sh | sh
 ```
 
-下载完成后即 **100% 离线可用**，无需再次联网。可通过 `lumigrep models list` 查看本地已装模型。
+**Windows (PowerShell)**：
 
-### 3. 开始搜图
+```powershell
+irm https://raw.githubusercontent.com/YuChiHuaCheng/lumigrep/main/install.ps1 | iex
+```
+
+> 可选参数（通过环境变量指定）：
+> - 想装更轻更快的 `lite` 档（90 MB）：`LUMIGREP_PACK=lite curl -fsSL https://raw.githubusercontent.com/YuChiHuaCheng/lumigrep/main/install.sh | sh`
+> - 国内网络配加速前缀：`LUMIGREP_MIRROR=https://gh-proxy.com curl -fsSL ... | sh`
+> - 只装二进制、暂不下模型：`LUMIGREP_PACK=none curl -fsSL ... | sh`
+
+<details>
+<summary>手动下载安装包（适合内网或想自行校验的同学）</summary>
+
+1. 从 [GitHub Releases](https://github.com/YuChiHuaCheng/lumigrep/releases/latest) 下载对应平台压缩包并解压：
+   - **macOS (Apple Silicon)**: `lumigrep-macos-arm64.tar.gz`（首次运行执行 `xattr -dr com.apple.quarantine ./lumigrep`）
+   - **Windows (x64)**: `lumigrep-windows-x64.zip`
+   - **Linux (x64)**: `lumigrep-linux-x64.tar.gz`
+2. 下载离线模型包（自动校验 SHA-256，下完即 100% 离线可用）：
+   ```bash
+   lumigrep models download --pack pro    # 高精版（240 MB 下载，细粒度最强）
+   # 或 lumigrep models download --pack lite   # 极速版（90 MB 下载，46~60 张/秒）
+   ```
+
+</details>
+
+### 开始搜图
 
 ```bash
 # 1) 预建索引（可选，外置 --index-path 不污染原片目录）
