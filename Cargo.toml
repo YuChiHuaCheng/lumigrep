@@ -1,0 +1,36 @@
+[package]
+name = "lumigrep"
+version = "0.1.0"
+edition = "2024"
+description = "Fast, private, Chinese+English local semantic image & Camera RAW search engine (single binary, zero PyTorch, CLI + Sidecar)"
+license = "MIT"
+repository = "https://github.com/YuChiHuaCheng/lumigrep"
+keywords = ["clip", "image-search", "semantic-search", "raw", "onnx"]
+categories = ["command-line-utilities", "multimedia::images"]
+
+[[bin]]
+name = "lumigrep"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1.0"
+clap = { version = "4.5", features = ["derive", "env"] }
+dirs = "6.0"
+flate2 = "1.1"
+half = "2.7"
+image = { version = "0.25", default-features = false, features = ["bmp", "gif", "jpeg", "png", "tiff", "webp"] }
+ort = { version = "2.0.0-rc.15", default-features = false, features = ["std", "download-binaries", "tls-rustls", "copy-dylibs", "api-31"] }
+rayon = "1.10"
+rusqlite = { version = "0.44", features = ["bundled"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+tar = "0.4"
+tokenizers = { version = "1.0", default-features = false, features = ["convert", "normalizers", "bpe", "unigram", "wordpiece", "wordlevel", "unicode-scripts"] }
+walkdir = "2.5"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

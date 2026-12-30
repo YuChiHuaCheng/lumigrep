@@ -1,0 +1,9 @@
+/target
+/models
+/release-assets
+/model-tools/.venv
+/model-tools/__pycache__
+*.db
+*.db-shm
+*.db-wal
+.DS_Store
