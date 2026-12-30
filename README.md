@@ -82,7 +82,14 @@
 
 ## 快速上手
 
-### 一行命令全自动安装（推荐）
+### 方式 1：Homebrew 安装（macOS / Linux）
+
+```bash
+brew install YuChiHuaCheng/tap/lumigrep
+lumigrep models download --pack pro    # 下载高精版（240 MB），或 --pack lite（90 MB 极速版）
+```
+
+### 方式 2：一行命令全自动安装（macOS / Linux / Windows）
 
 自动完成：**下载单文件二进制 → 装入系统 PATH → macOS 自动解除隔离 → 下载并校验离线模型包**，装完直接搜图：
 
